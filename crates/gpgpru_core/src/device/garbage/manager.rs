@@ -1,22 +1,17 @@
-use super::{Collectable, GarbageManager, Zombie};
-use crate::device::AllocationManager;
-use crate::page::PageTracker;
-
-use crossbeam_queue::SegQueue;
-use parking_lot::Mutex;
+use super::*;
 
 impl GarbageManager {
     pub(crate) fn new() -> Self {
         Self {
             pending: SegQueue::new(),
-            active: Mutex::new(Vec::with_capacity(128)),
+            active: Mutex::new(BinaryHeap::new()),
         }
     }
 
     pub(crate) fn push(&self, target_timeline: u64, payload: Collectable) {
         self.pending.push(Zombie {
             target_timeline,
-            payload: Some(payload),
+            payload: payload,
         });
     }
 
@@ -27,27 +22,33 @@ impl GarbageManager {
         page_tracker: &PageTracker,
         current_gpu_timeline: u64,
     ) {
-        let mut active = self.active.lock();
+        let mut ready = Vec::new();
 
-        while let Some(zombie) = self.pending.pop() {
-            active.push(zombie);
-        }
+        {
+            let mut active = self.active.lock();
 
-        if active.is_empty() {
-            return;
-        }
-
-        active.retain_mut(|zombie| {
-            if zombie.target_timeline <= current_gpu_timeline {
-                // Use option to take & destroy
-                if let Some(payload) = zombie.payload.take() {
-                    payload.dispose(device, alloc_manager, page_tracker);
+            // 1. Finished objects
+            while let Some(zombie) = self.pending.pop() {
+                if zombie.target_timeline <= current_gpu_timeline {
+                    ready.push(zombie.payload);
+                } else {
+                    active.push(Reverse(zombie));
                 }
-                false // Memory is Dropped.
-            } else {
-                true // GPU is still using the resource
             }
-        });
+
+            // 2. Peek fastest target timeline
+            while let Some(Reverse(oldest)) = active.peek() {
+                if oldest.target_timeline <= current_gpu_timeline {
+                    ready.push(active.pop().unwrap().0.payload);
+                } else {
+                    break;
+                }
+            }
+        } // Mutex guard drop
+
+        for payload in ready {
+            payload.dispose(device, alloc_manager, page_tracker);
+        }
     }
 
     pub(crate) unsafe fn destroy(
@@ -56,18 +57,13 @@ impl GarbageManager {
         alloc_manager: &AllocationManager,
         page_tracker: &PageTracker,
     ) {
-        let mut active = self.active.lock();
-        active.retain_mut(|zombie| {
-            if let Some(payload) = zombie.payload.take() {
-                payload.dispose(device, alloc_manager, page_tracker);
-            }
-            false
-        });
+        let active = std::mem::take(self.active.get_mut());
+        for Reverse(zombie) in active {
+            zombie.payload.dispose(device, alloc_manager, page_tracker);
+        }
 
-        while let Some(mut zombie) = self.pending.pop() {
-            if let Some(payload) = zombie.payload.take() {
-                payload.dispose(device, alloc_manager, page_tracker);
-            }
+        while let Some(zombie) = self.pending.pop() {
+            zombie.payload.dispose(device, alloc_manager, page_tracker);
         }
     }
 }

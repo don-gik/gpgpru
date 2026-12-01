@@ -73,47 +73,40 @@ impl MemoryLocation {
     }
 }
 
-/// A zero-sized compile-time marker encoding memory location as a `const u8` generic.
-///
-/// This type exists purely so you can write `.on(Shared)` instead of `.on::<{ MemoryLocation::Shared as u8 }>()`
-/// (because nobody wants to type that). You shouldn't need to construct `LocationTag` manually—just
-/// use the pre-defined [`GpuOnly`], [`CpuToGpu`], [`GpuToCpu`], and [`Shared`] constants.
-pub struct LocationTag<const LOC: u8>;
-
-impl<const LOC: u8> LocationTag<LOC> {
-    /// The underlying `u8` discriminant corresponding to memory location.
-    pub const VALUE: u8 = LOC;
-
-    /// Unwraps this compile-time tag into its raw `u8` value.
-    pub const fn to_u8(self) -> u8 {
-        LOC
-    }
+mod private {
+    pub trait Sealed {}
+    impl Sealed for super::GpuOnly {}
+    impl Sealed for super::CpuToGpu {}
+    impl Sealed for super::GpuToCpu {}
+    impl Sealed for super::Shared {}
 }
 
-/// Compile-time tag for gpu only memory.
-///
-/// Pass this to [`create_buffer`] via `.on(GpuOnly)` (though it's already the default).
-/// Fast VRAM for shaders; strictly off-limits to direct CPU pointers.
-#[allow(non_upper_case_globals)]
-pub const GpuOnly: LocationTag<{ MemoryLocation::GpuOnly as u8 }> = LocationTag;
+pub trait Location: private::Sealed + 'static {
+    const LOCATION: MemoryLocation;
+}
 
-/// Compile-time tag for cpu to gpu memory.
-///
-/// Pass this to [`create_buffer`] via `.on(CpuToGpu)` when you want a host-visible buffer
-/// tailored for streaming data from the CPU to the GPU.
-#[allow(non_upper_case_globals)]
-pub const CpuToGpu: LocationTag<{ MemoryLocation::CpuToGpu as u8 }> = LocationTag;
+/// Device-local VRAM (`DEVICE_LOCAL`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuOnly;
+/// Host-visible staging/upload memory (`HOST_VISIBLE | HOST_COHERENT`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CpuToGpu;
+/// Host-visible readback memory (`HOST_VISIBLE | HOST_CACHED`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuToCpu;
+/// Unified/shared memory (`DEVICE_LOCAL | HOST_VISIBLE`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Shared;
 
-/// Compile-time tag for shared memory.
-///
-/// Pass this to [`create_buffer`] via `.on(Shared)` when you want both the CPU and GPU
-/// to share direct access to the buffer (great for APUs, Apple Silicon, or ReBAR).
-#[allow(non_upper_case_globals)]
-pub const Shared: LocationTag<{ MemoryLocation::Shared as u8 }> = LocationTag;
-
-/// Compile-time tag for gpu to cpu memory.
-///
-/// Pass this to [`create_buffer`] via `.on(GpuToCpu)` when the GPU produces results
-/// that the CPU needs to read back efficiently.
-#[allow(non_upper_case_globals)]
-pub const GpuToCpu: LocationTag<{ MemoryLocation::GpuToCpu as u8 }> = LocationTag;
+impl Location for GpuOnly {
+    const LOCATION: MemoryLocation = MemoryLocation::GpuOnly;
+}
+impl Location for CpuToGpu {
+    const LOCATION: MemoryLocation = MemoryLocation::CpuToGpu;
+}
+impl Location for GpuToCpu {
+    const LOCATION: MemoryLocation = MemoryLocation::GpuToCpu;
+}
+impl Location for Shared {
+    const LOCATION: MemoryLocation = MemoryLocation::Shared;
+}

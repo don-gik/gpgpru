@@ -36,10 +36,10 @@ impl<'a, T> BufferInit<'a, T> for &'a Vec<T> {
 // Builder Definition
 // ----------------------------------------------------------------
 
-pub struct BufferBuilder<'a, T, const LOC: u8 = { GpuOnly.to_u8() }> {
+pub struct BufferBuilder<'a, T, L: Location = GpuOnly> {
     source: BufferSource<'a, T>,
     name: &'a str,
-    _marker: PhantomData<T>,
+    _marker: PhantomData<(T, L)>,
 }
 
 // ----------------------------------------------------------------
@@ -89,9 +89,7 @@ pub struct BufferBuilder<'a, T, const LOC: u8 = { GpuOnly.to_u8() }> {
 /// # Ok(())
 /// # }
 /// ```
-pub fn create_buffer<'a, T>(
-    init: impl BufferInit<'a, T>,
-) -> BufferBuilder<'a, T, { GpuOnly.to_u8() }> {
+pub fn create_buffer<'a, T>(init: impl BufferInit<'a, T>) -> BufferBuilder<'a, T, GpuOnly> {
     BufferBuilder {
         source: init.into_source(),
         name: "GpuBuffer",
@@ -175,16 +173,13 @@ pub fn write_buffer<'a, 'b, T>(slice: &'a mut GpuSlice<'b, T>) -> BufferWriteBui
 // BufferBuilder Implementation
 // ----------------------------------------------------------------
 
-impl<'a, T: Copy, const LOC: u8> BufferBuilder<'a, T, LOC> {
+impl<'a, T: Copy, L: Location> BufferBuilder<'a, T, L> {
     pub fn named(mut self, name: &'a str) -> Self {
         self.name = name;
         self
     }
 
-    pub fn on<const NEW_LOC: u8>(
-        self,
-        _location: LocationTag<NEW_LOC>,
-    ) -> BufferBuilder<'a, T, NEW_LOC> {
+    pub fn on<NL: Location>(self, _location: NL) -> BufferBuilder<'a, T, NL> {
         BufferBuilder {
             source: self.source,
             name: self.name,
@@ -192,7 +187,7 @@ impl<'a, T: Copy, const LOC: u8> BufferBuilder<'a, T, LOC> {
         }
     }
 
-    pub fn with(self, device: &Device) -> Result<GpuBuffer<T, LOC>> {
+    pub fn with(self, device: &Device) -> Result<GpuBuffer<T, L>> {
         let size = match self.source {
             BufferSource::Data(slice) => (slice.len() * std::mem::size_of::<T>()) as u64,
             BufferSource::Count(count) => (count * std::mem::size_of::<T>()) as u64,
@@ -224,7 +219,7 @@ impl<'a, T: Copy, const LOC: u8> BufferBuilder<'a, T, LOC> {
                 .get_buffer_memory_requirements(buffer)
         };
 
-        let desc = MemoryLocation::from_u8(LOC).allocation_desc(self.name, requirements);
+        let desc = L::LOCATION.allocation_desc(self.name, requirements);
 
         let allocation = device.shared.allocator.allocate(desc)?;
 
@@ -371,10 +366,21 @@ fn write_buffer_internal<T: Copy>(
     let size = src.len() * std::mem::size_of::<T>();
 
     // 1. ReBAR / UMA / HostVisible: Mapped Pointer Direct Copy
-    if let Some(mapped) = slice.try_as_mut_slice() {
-        let count = src.len().min(mapped.len());
-        mapped[..count].copy_from_slice(&src[..count]);
-        return Ok(());
+    if slice.is_host_visible() {
+        let last_access_epoch = device
+            .shared
+            .page_tracker
+            .get_last_access_epoch(slice.bda(), slice.size());
+
+        if last_access_epoch > 0 {
+            device.wait_timeline(SemaphoreValue(last_access_epoch))?;
+        }
+
+        if let Some(mapped) = unsafe { slice.try_as_mut_slice() } {
+            let count = src.len().min(mapped.len());
+            mapped[..count].copy_from_slice(&src[..count]);
+            return Ok(());
+        }
     }
 
     // 2. GPU-Only & <= 64KB & 4-byte aligned: vkCmdUpdateBuffer (dma::update)

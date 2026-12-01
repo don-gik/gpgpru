@@ -3,6 +3,9 @@ mod manager;
 use super::*;
 use crate::buffer::linear::BufferTrash;
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
 pub(crate) trait Dispose {
     fn dispose(
         self,
@@ -34,10 +37,33 @@ impl Collectable {
 
 pub(crate) struct Zombie {
     pub(crate) target_timeline: u64,
-    pub(crate) payload: Option<Collectable>,
+    pub(crate) payload: Collectable,
+}
+
+impl PartialEq for Zombie {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.target_timeline == other.target_timeline
+    }
+}
+
+impl Eq for Zombie {}
+
+impl PartialOrd for Zombie {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Zombie {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.target_timeline.cmp(&other.target_timeline)
+    }
 }
 
 pub struct GarbageManager {
     pending: SegQueue<Zombie>,
-    active: Mutex<Vec<Zombie>>,
+    active: Mutex<BinaryHeap<Reverse<Zombie>>>,
 }

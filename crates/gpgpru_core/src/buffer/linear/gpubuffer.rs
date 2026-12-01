@@ -18,19 +18,13 @@ pub struct GpuSlice<'a, T> {
     pub(crate) offset: u64,
     pub(crate) mapped_ptr: Option<NonNull<u8>>,
     pub(crate) loc: MemoryLocation,
+    pub(crate) trash: Option<BufferTrash>,
+    pub(crate) shared: Option<Arc<SharedContext>>,
     _marker: PhantomData<(&'a (), T)>,
 }
 
-impl<'a, T> Copy for GpuSlice<'a, T> {}
-impl<'a, T> Clone for GpuSlice<'a, T> {
-    #[inline(always)]
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-unsafe impl<'a, T> Send for GpuSlice<'a, T> {}
-unsafe impl<'a, T> Sync for GpuSlice<'a, T> {}
+unsafe impl<'a, T: Send + Sync> Send for GpuSlice<'a, T> {}
+unsafe impl<'a, T: Sync> Sync for GpuSlice<'a, T> {}
 
 impl<'a, T> GpuSlice<'a, T> {
     /// Returns the [`MemoryLocation`] where this slice's backing buffer resides.
@@ -80,16 +74,22 @@ impl<'a, T> GpuSlice<'a, T> {
     /// # Panics
     ///
     /// Panics if the requested element range goes out of bounds of the current slice.
-    pub fn slice<R: RangeBounds<u64>>(&self, range: R) -> GpuSlice<'a, T> {
+    pub fn slice<R: RangeBounds<u64>>(&self, range: R) -> GpuSlice<'_, T> {
         let elem_size = std::mem::size_of::<T>() as u64;
         let start = match range.start_bound() {
-            Bound::Included(&s) => s * elem_size,
-            Bound::Excluded(&s) => (s + 1) * elem_size,
+            Bound::Included(&s) => s.checked_mul(elem_size).expect("GpuSlice start overflow"),
+            Bound::Excluded(&s) => s
+                .checked_add(1)
+                .and_then(|s| s.checked_mul(elem_size))
+                .expect("GpuSlice start overflow"),
             Bound::Unbounded => 0,
         };
         let end = match range.end_bound() {
-            Bound::Included(&e) => (e + 1) * elem_size,
-            Bound::Excluded(&e) => e * elem_size,
+            Bound::Included(&e) => e
+                .checked_add(1)
+                .and_then(|e| e.checked_mul(elem_size))
+                .expect("GpuSlice end overflow"),
+            Bound::Excluded(&e) => e.checked_mul(elem_size).expect("GpuSlice end overflow"),
             Bound::Unbounded => self.size,
         };
 
@@ -107,14 +107,26 @@ impl<'a, T> GpuSlice<'a, T> {
                 .mapped_ptr
                 .map(|ptr| unsafe { NonNull::new_unchecked(ptr.as_ptr().add(start as usize)) }),
             loc: self.loc,
+            trash: None,
+            shared: self.shared.clone(),
             _marker: PhantomData,
         }
     }
 
     /// Returns a copy of this `GpuSlice` view.
     #[inline]
-    pub fn as_slice(&self) -> GpuSlice<'a, T> {
-        *self
+    pub fn as_slice(&self) -> GpuSlice<'_, T> {
+        GpuSlice {
+            buffer: self.buffer,
+            bda: self.bda,
+            size: self.size,
+            offset: self.offset,
+            mapped_ptr: self.mapped_ptr,
+            loc: self.loc,
+            trash: None,
+            shared: self.shared.clone(),
+            _marker: PhantomData,
+        }
     }
 
     /// Directly exposes the underlying memory as a standard CPU slice `&[T]`, if host-mapped.
@@ -138,7 +150,7 @@ impl<'a, T> GpuSlice<'a, T> {
     /// Returns `None` if the buffer lives in [`GpuOnly`] memory.
     /// Beware of data races if the GPU is currently touching this buffer!
     #[inline]
-    pub fn try_as_mut_slice(&mut self) -> Option<&mut [T]> {
+    pub unsafe fn try_as_mut_slice(&mut self) -> Option<&mut [T]> {
         let ptr = self.mapped_ptr?;
         let elem_size = std::mem::size_of::<T>();
         let count = if elem_size == 0 {
@@ -147,6 +159,35 @@ impl<'a, T> GpuSlice<'a, T> {
             (self.size as usize) / elem_size
         };
         Some(unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr() as *mut T, count) })
+    }
+
+    #[inline]
+    #[allow(clippy::should_implement_trait)]
+    pub fn clone(&self) -> GpuSlice<'_, T> {
+        GpuSlice {
+            buffer: self.buffer,
+            bda: self.bda,
+            size: self.size,
+            offset: self.offset,
+            mapped_ptr: self.mapped_ptr,
+            loc: self.loc,
+            trash: None,
+            shared: self.shared.clone(),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<'a, T> Drop for GpuSlice<'a, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let (Some(trash), Some(shared)) = (self.trash.take(), self.shared.take()) {
+            let target_timeline = shared
+                .page_tracker
+                .get_last_access_epoch(trash.bda, trash.size);
+
+            shared.gc.push(target_timeline, Collectable::Buffer(trash));
+        }
     }
 }
 
@@ -165,17 +206,16 @@ impl<'a, T> GpuSlice<'a, T> {
 /// # Type Parameters
 ///
 /// - `T`: The element type stored in the buffer.
-/// - `LOC`: A const-generic tag encoding the [`MemoryLocation`] (defaults to [`GpuOnly`]).
-pub struct GpuBuffer<T, const LOC: u8 = { GpuOnly.to_u8() }> {
+/// - `L`: A type-level tag encoding the [`MemoryLocation`] (defaults to [`GpuOnly`]).
+pub struct GpuBuffer<T, L: Location = GpuOnly> {
     inner: GpuSlice<'static, T>,
-    pub(crate) allocation: Option<Allocation>,
-    shared: Arc<SharedContext>,
+    marker: PhantomData<L>,
 }
 
-unsafe impl<T, const LOC: u8> Send for GpuBuffer<T, LOC> {}
-unsafe impl<T, const LOC: u8> Sync for GpuBuffer<T, LOC> {}
+unsafe impl<T: Send, L: Location> Send for GpuBuffer<T, L> {}
+unsafe impl<T: Sync, L: Location> Sync for GpuBuffer<T, L> {}
 
-impl<T, const LOC: u8> GpuBuffer<T, LOC> {
+impl<T, L: Location> GpuBuffer<T, L> {
     pub(crate) fn new(
         buffer: vk::Buffer,
         allocation: Option<Allocation>,
@@ -188,6 +228,13 @@ impl<T, const LOC: u8> GpuBuffer<T, LOC> {
             .and_then(|a| a.mapped_ptr())
             .map(|ptr| ptr.cast());
 
+        let trash = allocation.map(|allocation| BufferTrash {
+            buffer,
+            allocation,
+            bda: device_address,
+            size,
+        });
+
         Self {
             inner: GpuSlice {
                 buffer,
@@ -195,16 +242,26 @@ impl<T, const LOC: u8> GpuBuffer<T, LOC> {
                 size,
                 offset: 0,
                 mapped_ptr,
-                loc: MemoryLocation::from_u8(LOC),
+                loc: L::LOCATION,
+                trash,
+                shared: Some(shared),
                 _marker: PhantomData,
             },
-            allocation,
-            shared,
+            marker: PhantomData,
         }
+    }
+
+    /// Directly exposes the underlying memory as a mutable CPU slice `&mut [T]`, if host-mapped.
+    ///
+    /// Returns `None` if the buffer lives in [`GpuOnly`] memory.
+    /// Beware of data races if the GPU is currently touching this buffer!
+    #[inline]
+    pub fn try_as_mut_slice(&mut self) -> Option<&mut [T]> {
+        unsafe { self.inner.try_as_mut_slice() }
     }
 }
 
-impl<T, const LOC: u8> Deref for GpuBuffer<T, LOC> {
+impl<T, L: Location> Deref for GpuBuffer<T, L> {
     type Target = GpuSlice<'static, T>;
 
     #[inline(always)]
@@ -213,33 +270,9 @@ impl<T, const LOC: u8> Deref for GpuBuffer<T, LOC> {
     }
 }
 
-impl<T, const LOC: u8> DerefMut for GpuBuffer<T, LOC> {
+impl<T, L: Location> DerefMut for GpuBuffer<T, L> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.inner
-    }
-}
-
-impl<T, const LOC: u8> Drop for GpuBuffer<T, LOC> {
-    fn drop(&mut self) {
-        if let Some(allocation) = self.allocation.take() {
-            let target_timeline = self
-                .shared
-                .page_tracker
-                .get_last_access_epoch(self.inner.bda(), self.inner.size());
-
-            let trash = BufferTrash {
-                buffer: self.inner.buffer,
-                allocation,
-                bda: self.inner.bda,
-                size: self.inner.size,
-            };
-
-            // dbg!(target_timeline);
-
-            self.shared
-                .gc
-                .push(target_timeline, Collectable::Buffer(trash));
-        }
     }
 }
